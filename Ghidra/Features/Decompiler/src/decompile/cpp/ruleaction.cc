@@ -5204,6 +5204,109 @@ int4 RuleHumptyDumpty::applyOp(PcodeOp *op,Funcdata &data)
   return 1;
 }
 
+/// \class RulePieceAddSub
+/// \brief Simplify add-to-sub-register pattern: `concat( INT_ADD(sub(V,c), N), sub(V,0) )  =>  V + (N << c*8)`
+///
+/// A modification of a high or low sub-piece that is then concatenated back can be
+/// simplified to a single addition on the full value with the constant shifted appropriately.
+void RulePieceAddSub::getOpList(vector<uint4> &oplist) const
+
+{
+  oplist.push_back(CPUI_PIECE);
+}
+
+int4 RulePieceAddSub::applyOp(PcodeOp *op,Funcdata &data)
+
+{
+  // PIECE(in0=hi, in1=lo)
+  // Look for pattern: one input is INT_ADD(SUBPIECE(V,off), const)
+  // and the other input is SUBPIECE(V, 0) or SUBPIECE(V, off2) such that they tile V.
+
+  for (int4 i = 0; i < 2; ++i) {
+    // i==0: check if input 0 (hi) has the ADD
+    // i==1: check if input 1 (lo) has the ADD
+    Varnode *vnAdd = op->getIn(i);
+    Varnode *vnOther = op->getIn(1 - i);
+
+    if (!vnAdd->isWritten()) continue;
+    PcodeOp *addOp = vnAdd->getDef();
+    if (addOp->code() != CPUI_INT_ADD) continue;
+
+    // One input of ADD should be SUBPIECE, the other a constant
+    Varnode *addIn0 = addOp->getIn(0);
+    Varnode *addIn1 = addOp->getIn(1);
+    PcodeOp *subAdd;
+    Varnode *constVn;
+    if (addIn0->isWritten() && addIn0->getDef()->code() == CPUI_SUBPIECE && addIn1->isConstant()) {
+      subAdd = addIn0->getDef();
+      constVn = addIn1;
+    } else if (addIn1->isWritten() && addIn1->getDef()->code() == CPUI_SUBPIECE && addIn0->isConstant()) {
+      subAdd = addIn1->getDef();
+      constVn = addIn0;
+    } else {
+      continue;
+    }
+
+    // The other PIECE input should be SUBPIECE of the same root
+    if (!vnOther->isWritten()) continue;
+    PcodeOp *subOther = vnOther->getDef();
+    if (subOther->code() != CPUI_SUBPIECE) continue;
+
+    Varnode *root = subAdd->getIn(0);
+    if (root != subOther->getIn(0)) continue;
+
+    // Do not collapse if root is address-tied (memory location) or written via INDIRECT,
+    // as the PIECE tracks a partial write that must be preserved for SSA correctness.
+    if (root->isAddrTied()) continue;
+    if (root->isPersist()) continue;
+    if (root->isWritten() && root->getDef()->code() == CPUI_INDIRECT) continue;
+
+    int4 addSubOff = (int4)subAdd->getIn(1)->getOffset();
+    int4 otherOff = (int4)subOther->getIn(1)->getOffset();
+    int4 addSize = vnAdd->getSize();
+    int4 otherSize = vnOther->getSize();
+
+    // For PIECE(hi, lo): hi is at offset otherSize from bottom, lo is at offset 0
+    // input 0 is hi part, input 1 is lo part
+    int4 hiOff, loOff, hiSize, loSize;
+    if (i == 0) {
+      // input 0 (hi) has the add
+      hiOff = addSubOff;
+      hiSize = addSize;
+      loOff = otherOff;
+      loSize = otherSize;
+    } else {
+      // input 1 (lo) has the add
+      loOff = addSubOff;
+      loSize = addSize;
+      hiOff = otherOff;
+      hiSize = otherSize;
+    }
+
+    // lo part must start at offset 0 in root, hi part at offset loSize
+    if (loOff != 0) continue;
+    if (hiOff != loSize) continue;
+    // Together they must cover the whole root
+    if (hiSize + loSize != (int4)root->getSize()) continue;
+    // Output size must match root
+    if ((int4)op->getOut()->getSize() != (int4)root->getSize()) continue;
+
+    // Check lone descends
+    if (vnAdd->loneDescend() != op) continue;
+
+    // Compute the shifted constant
+    int4 shiftAmt = addSubOff * 8;
+    uintb mask = calc_mask(addSize);
+    uintb val = (constVn->getOffset() & mask) << shiftAmt;
+
+    data.opSetOpcode(op, CPUI_INT_ADD);
+    data.opSetInput(op, root, 0);
+    data.opSetInput(op, data.newConstant(root->getSize(), val), 1);
+    return 1;
+  }
+  return 0;
+}
+
 /// \class RuleDumptyHump
 /// \brief Simplify join and break apart: `sub( concat(V,W), c)  =>  sub(W,c)`
 ///
@@ -11220,6 +11323,915 @@ int4 RuleExpandLoad::applyOp(PcodeOp *op,Funcdata &data)
     data.opInsertAfter(subOp, op);
   }
   return 1;
+}
+
+/// \class RulePieceCarryAdd
+/// \brief Collapse carry-based add/sub feeding a PIECE:  `PIECE(hi1+hi2+zext(carry(lo1,lo2)), lo1+lo2)` => `PIECE(hi1,lo1) + PIECE(hi2,lo2)`
+///
+/// Also handles subtraction: `PIECE(hi1-hi2-zext(lo1<lo2), lo1-lo2)` => `PIECE(hi1,lo1) - PIECE(hi2,lo2)`
+void RulePieceCarryAdd::getOpList(vector<uint4> &oplist) const
+
+{
+  oplist.push_back(CPUI_PIECE);
+}
+
+/// \brief Check if \b vn is ZEXT of CARRY(a,b) and that a,b match lo1,lo2 (in either order)
+/// \param vn is the varnode to check
+/// \param lo1 is the first expected operand
+/// \param lo2 is the second expected operand
+/// \return \b true if the pattern matches
+static bool isZextCarry(Varnode *vn,Varnode *lo1,Varnode *lo2)
+
+{
+  if (!vn->isWritten()) return false;
+  PcodeOp *zop = vn->getDef();
+  if (zop->code() != CPUI_INT_ZEXT) return false;
+  Varnode *cvn = zop->getIn(0);
+  if (!cvn->isWritten()) return false;
+  PcodeOp *cop = cvn->getDef();
+  if (cop->code() != CPUI_INT_CARRY) return false;
+  Varnode *a = cop->getIn(0);
+  Varnode *b = cop->getIn(1);
+  if ((a == lo1 && b == lo2) || (a == lo2 && b == lo1))
+    return true;
+  return false;
+}
+
+/// \brief Check if \b vn is ZEXT of INT_LESS(lo1,lo2) (unsigned borrow)
+/// \param vn is the varnode to check
+/// \param lo1 is the expected first operand (minuend)
+/// \param lo2 is the expected second operand (subtrahend)
+/// \return \b true if the pattern matches
+static bool isZextLess(Varnode *vn,Varnode *lo1,Varnode *lo2)
+
+{
+  if (!vn->isWritten()) return false;
+  PcodeOp *zop = vn->getDef();
+  if (zop->code() != CPUI_INT_ZEXT) return false;
+  Varnode *cvn = zop->getIn(0);
+  if (!cvn->isWritten()) return false;
+  PcodeOp *cop = cvn->getDef();
+  if (cop->code() != CPUI_INT_LESS) return false;
+  // For borrow, order matters: lo1 < lo2
+  if (cop->getIn(0) == lo1 && cop->getIn(1) == lo2)
+    return true;
+  return false;
+}
+
+/// \brief Check if \b vn equals \b -1 * \b base (i.e. negated via INT_MULT by -1)
+/// \param vn is the varnode to check
+/// \param base is the expected base varnode being negated
+/// \param size is the size in bytes for the mask
+/// \return \b true if vn = base * -1
+static bool isNegation(Varnode *vn,Varnode *base,int4 size)
+
+{
+  if (!vn->isWritten()) return false;
+  PcodeOp *mop = vn->getDef();
+  if (mop->code() != CPUI_INT_MULT) return false;
+  Varnode *a = mop->getIn(0);
+  Varnode *b = mop->getIn(1);
+  if (a == base && b->isConstant() && b->getOffset() == calc_mask(size))
+    return true;
+  if (b == base && a->isConstant() && a->getOffset() == calc_mask(size))
+    return true;
+  if (base == (Varnode *)0) {
+    if (b->isConstant() && b->getOffset() == calc_mask(size))
+      return true;
+    if (a->isConstant() && a->getOffset() == calc_mask(size))
+      return true;
+  }
+  return false;
+}
+
+/// \brief Extract lo1 and lo2 from the lo part of a sub pattern
+/// \param loOp is the defining op of the lo result
+/// \param lo1 will hold the minuend
+/// \param lo2 will hold the subtrahend
+/// \return \b true if lo is lo1-lo2 in some form
+static bool matchLoSub(PcodeOp *loOp,Varnode *&lo1,Varnode *&lo2)
+
+{
+  if (loOp->code() == CPUI_INT_SUB) {
+    lo1 = loOp->getIn(0);
+    lo2 = loOp->getIn(1);
+    return true;
+  }
+  if (loOp->code() == CPUI_INT_ADD) {
+    // a + b*(-1) form
+    Varnode *a = loOp->getIn(0);
+    Varnode *b = loOp->getIn(1);
+    int4 size = a->getSize();
+    if (b->isWritten() && b->getDef()->code() == CPUI_INT_MULT) {
+      PcodeOp *mop = b->getDef();
+      Varnode *m0 = mop->getIn(0);
+      Varnode *m1 = mop->getIn(1);
+      if (m1->isConstant() && m1->getOffset() == calc_mask(size)) {
+	lo1 = a;
+	lo2 = m0;
+	return true;
+      }
+      if (m0->isConstant() && m0->getOffset() == calc_mask(size)) {
+	lo1 = a;
+	lo2 = m1;
+	return true;
+      }
+    }
+    if (a->isWritten() && a->getDef()->code() == CPUI_INT_MULT) {
+      PcodeOp *mop = a->getDef();
+      Varnode *m0 = mop->getIn(0);
+      Varnode *m1 = mop->getIn(1);
+      if (m1->isConstant() && m1->getOffset() == calc_mask(size)) {
+	lo1 = b;
+	lo2 = m0;
+	return true;
+      }
+      if (m0->isConstant() && m0->getOffset() == calc_mask(size)) {
+	lo1 = b;
+	lo2 = m1;
+	return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// \brief Try to match the hi part as hi1 + hi2 + zext(carry(lo1,lo2)) for the add pattern
+/// \param hiVn is the hi result varnode
+/// \param lo1 is the lo operand 1
+/// \param lo2 is the lo operand 2
+/// \param hi1 will hold the first hi operand on success
+/// \param hi2 will hold the second hi operand on success
+/// \return \b true if matched
+static bool matchHiAdd(Varnode *hiVn,Varnode *lo1,Varnode *lo2,Varnode *&hi1,Varnode *&hi2)
+
+{
+  if (!hiVn->isWritten()) return false;
+  PcodeOp *hiOp = hiVn->getDef();
+  if (hiOp->code() != CPUI_INT_ADD) return false;
+  Varnode *a = hiOp->getIn(0);
+  Varnode *b = hiOp->getIn(1);
+
+  // Case 1: ADD(something, zext(carry(lo1,lo2)))  =>  something is hi1+hi2 or just hi1
+  // Case 2: ADD(zext(carry(lo1,lo2)), something)
+  for (int4 j = 0; j < 2; ++j) {
+    Varnode *candidate = (j == 0) ? b : a;
+    Varnode *other = (j == 0) ? a : b;
+
+    if (isZextCarry(candidate, lo1, lo2)) {
+      // other is hi1 + hi2 or just hi1 (with hi2 = 0)
+      if (other->isWritten() && other->getDef()->code() == CPUI_INT_ADD) {
+	hi1 = other->getDef()->getIn(0);
+	hi2 = other->getDef()->getIn(1);
+      }
+      else {
+	hi1 = other;
+	hi2 = (Varnode *)0;	// hi2 is implicitly 0
+      }
+      return true;
+    }
+
+    // Case 3: other is ADD and one of its inputs is zext(carry)
+    if (other->isWritten() && other->getDef()->code() == CPUI_INT_ADD) {
+      PcodeOp *innerAdd = other->getDef();
+      Varnode *ia = innerAdd->getIn(0);
+      Varnode *ib = innerAdd->getIn(1);
+      if (isZextCarry(ia, lo1, lo2)) {
+	hi1 = candidate;
+	hi2 = ib;
+	return true;
+      }
+      if (isZextCarry(ib, lo1, lo2)) {
+	hi1 = candidate;
+	hi2 = ia;
+	return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// \brief Try to match the hi part as hi1 - hi2 - zext(lo1 < lo2) for the sub pattern
+/// \param hiVn is the hi result varnode
+/// \param lo1 is the lo operand 1 (minuend)
+/// \param lo2 is the lo operand 2 (subtrahend)
+/// \param hi1 will hold the first hi operand on success
+/// \param hi2 will hold the second hi operand on success
+/// \return \b true if matched
+static bool matchHiSub(Varnode *hiVn,Varnode *lo1,Varnode *lo2,Varnode *&hi1,Varnode *&hi2)
+
+{
+  if (!hiVn->isWritten()) return false;
+  PcodeOp *hiOp = hiVn->getDef();
+  int4 hiSize = hiVn->getSize();
+
+  // Direct form: SUB(SUB(hi1, hi2), zext(less(lo1,lo2)))
+  if (hiOp->code() == CPUI_INT_SUB) {
+    Varnode *subA = hiOp->getIn(0);
+    Varnode *subB = hiOp->getIn(1);
+    if (isZextLess(subB, lo1, lo2)) {
+      if (subA->isWritten() && subA->getDef()->code() == CPUI_INT_SUB) {
+	hi1 = subA->getDef()->getIn(0);
+	hi2 = subA->getDef()->getIn(1);
+	return true;
+      }
+      // hi2 is implicitly 0
+      hi1 = subA;
+      hi2 = (Varnode *)0;
+      return true;
+    }
+  }
+
+  // Normalized form via ADD and MULT by -1:
+  // ADD(ADD(hi1, hi2*(-1)), zext(less)*(-1))
+  // or ADD(hi1, ADD(hi2*(-1), zext(less)*(-1)))
+  // etc.
+  if (hiOp->code() != CPUI_INT_ADD) return false;
+  Varnode *a = hiOp->getIn(0);
+  Varnode *b = hiOp->getIn(1);
+
+  // Look for negated zext(less) in the sum tree
+  for (int4 j = 0; j < 2; ++j) {
+    Varnode *candidate = (j == 0) ? b : a;
+    Varnode *other = (j == 0) ? a : b;
+
+    // candidate might be -zext(less(lo1,lo2))
+    if (candidate->isWritten()) {
+      Varnode *zextVn = (Varnode *)0;
+      if (isNegation(candidate, (Varnode *)0, hiSize)) {
+	// Extract what's being negated
+	PcodeOp *mop = candidate->getDef();
+	Varnode *m0 = mop->getIn(0);
+	Varnode *m1 = mop->getIn(1);
+	zextVn = m0->isConstant() ? m1 : m0;
+      }
+      if (zextVn != (Varnode *)0 && isZextLess(zextVn, lo1, lo2)) {
+	// other should be hi1 - hi2, i.e. hi1 + hi2*(-1) or ADD(hi1, neg(hi2))
+	if (other->isWritten() && other->getDef()->code() == CPUI_INT_ADD) {
+	  PcodeOp *innerAdd = other->getDef();
+	  Varnode *ia = innerAdd->getIn(0);
+	  Varnode *ib = innerAdd->getIn(1);
+	  // One of ia,ib should be negated
+	  if (ib->isWritten() && isNegation(ib, (Varnode *)0, hiSize)) {
+	    PcodeOp *nm = ib->getDef();
+	    Varnode *nm0 = nm->getIn(0);
+	    Varnode *nm1 = nm->getIn(1);
+	    hi1 = ia;
+	    hi2 = nm0->isConstant() ? nm1 : nm0;
+	    return true;
+	  }
+	  if (ia->isWritten() && isNegation(ia, (Varnode *)0, hiSize)) {
+	    PcodeOp *nm = ia->getDef();
+	    Varnode *nm0 = nm->getIn(0);
+	    Varnode *nm1 = nm->getIn(1);
+	    hi1 = ib;
+	    hi2 = nm0->isConstant() ? nm1 : nm0;
+	    return true;
+	  }
+	}
+	if (other->isWritten() && other->getDef()->code() == CPUI_INT_SUB) {
+	  hi1 = other->getDef()->getIn(0);
+	  hi2 = other->getDef()->getIn(1);
+	  return true;
+	}
+	// other is just hi1 with hi2 = 0
+	hi1 = other;
+	hi2 = (Varnode *)0;
+	return true;
+      }
+    }
+
+    // candidate might be ADD(something, -zext(less))
+    if (other->isWritten() && other->getDef()->code() == CPUI_INT_ADD) {
+      PcodeOp *innerAdd = other->getDef();
+      for (int4 k = 0; k < 2; ++k) {
+	Varnode *ic = innerAdd->getIn(k);
+	Varnode *io = innerAdd->getIn(1 - k);
+	Varnode *izext = (Varnode *)0;
+	if (ic->isWritten()) {
+	  PcodeOp *icDef = ic->getDef();
+	  if (icDef->code() == CPUI_INT_MULT) {
+	    Varnode *m0 = icDef->getIn(0);
+	    Varnode *m1 = icDef->getIn(1);
+	    if (m1->isConstant() && m1->getOffset() == calc_mask(hiSize))
+	      izext = m0;
+	    else if (m0->isConstant() && m0->getOffset() == calc_mask(hiSize))
+	      izext = m1;
+	  }
+	}
+	if (izext != (Varnode *)0 && isZextLess(izext, lo1, lo2)) {
+	  // candidate is hi1 or negated hi2, io is the other
+	  if (io->isWritten() && isNegation(io, (Varnode *)0, hiSize)) {
+	    PcodeOp *nm = io->getDef();
+	    Varnode *nm0 = nm->getIn(0);
+	    Varnode *nm1 = nm->getIn(1);
+	    hi1 = candidate;
+	    hi2 = nm0->isConstant() ? nm1 : nm0;
+	    return true;
+	  }
+	  if (candidate->isWritten() && isNegation(candidate, (Varnode *)0, hiSize)) {
+	    PcodeOp *nm = candidate->getDef();
+	    Varnode *nm0 = nm->getIn(0);
+	    Varnode *nm1 = nm->getIn(1);
+	    hi1 = io;
+	    hi2 = nm0->isConstant() ? nm1 : nm0;
+	    return true;
+	  }
+	  // Simple: candidate = hi1, hi2 = 0 (shouldn't normally happen for sub)
+	  hi1 = candidate;
+	  hi2 = (Varnode *)0;
+	  return true;
+	}
+      }
+    }
+  }
+  return false;
+}
+
+int4 RulePieceCarryAdd::applyOp(PcodeOp *op,Funcdata &data)
+
+{
+  // PIECE(hi_result, lo_result)
+  Varnode *hiVn = op->getIn(0);
+  Varnode *loVn = op->getIn(1);
+
+  if (!loVn->isWritten()) return 0;
+  PcodeOp *loOp = loVn->getDef();
+
+  Varnode *lo1, *lo2;
+  Varnode *hi1, *hi2;
+  bool isSub = false;
+
+  // Try addition pattern: lo = lo1 + lo2
+  if (loOp->code() == CPUI_INT_ADD) {
+    lo1 = loOp->getIn(0);
+    lo2 = loOp->getIn(1);
+    if (matchHiAdd(hiVn, lo1, lo2, hi1, hi2)) {
+      isSub = false;
+    }
+    else {
+      // Try subtraction pattern: lo = lo1 + lo2*(-1)  i.e. lo1 - lo2
+      Varnode *slo1, *slo2;
+      if (matchLoSub(loOp, slo1, slo2)) {
+	if (matchHiSub(hiVn, slo1, slo2, hi1, hi2)) {
+	  lo1 = slo1;
+	  lo2 = slo2;
+	  isSub = true;
+	}
+	else
+	  return 0;
+      }
+      else
+	return 0;
+    }
+  }
+  else if (loOp->code() == CPUI_INT_SUB) {
+    lo1 = loOp->getIn(0);
+    lo2 = loOp->getIn(1);
+    if (matchHiSub(hiVn, lo1, lo2, hi1, hi2)) {
+      isSub = true;
+    }
+    else
+      return 0;
+  }
+  else
+    return 0;
+
+  int4 loSize = loVn->getSize();
+  int4 hiSize = hiVn->getSize();
+  int4 wholeSize = loSize + hiSize;
+
+  // Sanity check: output size must match
+  if ((int4)op->getOut()->getSize() != wholeSize) return 0;
+
+  // Build PIECE(hi1, lo1)
+  PcodeOp *piece1op = data.newOp(2, op->getAddr());
+  data.opSetOpcode(piece1op, CPUI_PIECE);
+  Varnode *piece1 = data.newUniqueOut(wholeSize, piece1op);
+  data.opSetInput(piece1op, hi1, 0);
+  data.opSetInput(piece1op, lo1, 1);
+  data.opInsertBefore(piece1op, op);
+
+  // Build PIECE(hi2, lo2) -- if hi2 is null, use constant 0
+  PcodeOp *piece2op = data.newOp(2, op->getAddr());
+  data.opSetOpcode(piece2op, CPUI_PIECE);
+  Varnode *piece2 = data.newUniqueOut(wholeSize, piece2op);
+  if (hi2 == (Varnode *)0)
+    hi2 = data.newConstant(hiSize, 0);
+  data.opSetInput(piece2op, hi2, 0);
+  data.opSetInput(piece2op, lo2, 1);
+  data.opInsertBefore(piece2op, op);
+
+  // Transform original PIECE into ADD or SUB
+  data.opSetOpcode(op, isSub ? CPUI_INT_SUB : CPUI_INT_ADD);
+  data.opSetInput(op, piece1, 0);
+  data.opSetInput(op, piece2, 1);
+
+  return 1;
+}
+
+/// \class RulePieceNegate
+/// \brief Collapse a 32-bit negate pattern feeding a PIECE:
+/// `PIECE(-(hi +/- zext(lo != 0)), -lo)` => `INT_2COMP(PIECE(hi, lo))`
+///
+/// Handles two x86 compiler idioms for negating a 32-bit value in DX:AX:
+///   - `neg ax; sbb dx,0; neg dx` => `PIECE(-(hi - zext(lo!=0)), -lo)` (some compilers)
+///   - `neg ax; adc dx,0; neg dx` => `PIECE(-(hi + zext(lo!=0)), -lo)` (MSC 5.x)
+void RulePieceNegate::getOpList(vector<uint4> &oplist) const
+
+{
+  oplist.push_back(CPUI_PIECE);
+}
+
+/// Helper: check if \b vn is the two's complement (negation) of \b base.
+/// Returns \b true if vn = -base in one of these forms:
+///   - INT_2COMP(base)
+///   - INT_MULT(base, -1)
+///   - INT_SUB(0, base)
+static bool is2Comp(Varnode *vn,Varnode *&base)
+
+{
+  if (!vn->isWritten()) return false;
+  PcodeOp *def = vn->getDef();
+  if (def->code() == CPUI_INT_2COMP) {
+    base = def->getIn(0);
+    return true;
+  }
+  if (def->code() == CPUI_INT_MULT) {
+    Varnode *a = def->getIn(0);
+    Varnode *b = def->getIn(1);
+    uintb mask = calc_mask(vn->getSize());
+    if (b->isConstant() && b->getOffset() == mask) {
+      base = a;
+      return true;
+    }
+    if (a->isConstant() && a->getOffset() == mask) {
+      base = b;
+      return true;
+    }
+    return false;
+  }
+  if (def->code() == CPUI_INT_SUB) {
+    if (def->getIn(0)->isConstant() && def->getIn(0)->getOffset() == 0) {
+      base = def->getIn(1);
+      return true;
+    }
+  }
+  return false;
+}
+
+int4 RulePieceNegate::applyOp(PcodeOp *op,Funcdata &data)
+
+{
+  // Match: PIECE(neg_hi, neg_lo) where
+  //   neg_lo = -lo
+  //   neg_hi = -(hi - zext(lo != 0))
+  Varnode *hiVn = op->getIn(0);
+  Varnode *loVn = op->getIn(1);
+
+  // Match neg_lo = -lo
+  Varnode *lo = (Varnode *)0;
+  if (!is2Comp(loVn, lo)) return 0;
+
+  // Match neg_hi = -(hi - zext(lo != 0))
+  Varnode *hiInner = (Varnode *)0;
+  if (!is2Comp(hiVn, hiInner)) return 0;
+
+  // hiInner should be one of:
+  //   hi - zext(lo != 0)   (neg/sbb/neg form)
+  //   hi + zext(lo != 0)   (neg/adc/neg form, MSC 5.x)
+  // In p-code:
+  //   INT_SUB(hi, zext(lo!=0))
+  //   INT_ADD(hi, INT_MULT(zext(lo!=0), -1))
+  //   INT_ADD(hi, zext(lo!=0))          <-- MSC 5.x form
+  if (!hiInner->isWritten()) return 0;
+  PcodeOp *hiInnerOp = hiInner->getDef();
+  Varnode *hi = (Varnode *)0;
+  Varnode *borrowVn = (Varnode *)0;
+
+  if (hiInnerOp->code() == CPUI_INT_SUB) {
+    hi = hiInnerOp->getIn(0);
+    borrowVn = hiInnerOp->getIn(1);
+  }
+  else if (hiInnerOp->code() == CPUI_INT_ADD) {
+    Varnode *a = hiInnerOp->getIn(0);
+    Varnode *b = hiInnerOp->getIn(1);
+    Varnode *negBase = (Varnode *)0;
+    // First try: INT_ADD(hi, -zext(lo!=0)) — the subtraction-via-add form
+    if (is2Comp(b, negBase)) {
+      hi = a;
+      borrowVn = negBase;
+    }
+    else if (is2Comp(a, negBase)) {
+      hi = b;
+      borrowVn = negBase;
+    }
+    else {
+      // Second: INT_ADD(hi, zext(lo!=0)) — the MSC 5.x neg/adc/neg form
+      // Both forms negate to the same result: -(hi ± carry) with carry = zext(lo!=0)
+      // Try b as borrowVn first (most common), fall back to a
+      hi = a;
+      borrowVn = b;
+    }
+  }
+  else {
+    return 0;
+  }
+
+  // borrowVn should be ZEXT(lo != 0)
+  // For the ADD case, if borrowVn doesn't match, try swapping hi and borrowVn
+  // (handles both orderings of the ADD inputs)
+  bool borrowMatched = false;
+  for (int4 attempt = 0; attempt < 2; ++attempt) {
+    if (borrowVn->isWritten()) {
+      PcodeOp *zextOp = borrowVn->getDef();
+      if (zextOp->code() == CPUI_INT_ZEXT) {
+        Varnode *cmpVn = zextOp->getIn(0);
+        if (cmpVn->isWritten()) {
+          PcodeOp *cmpOp = cmpVn->getDef();
+          if (cmpOp->code() == CPUI_INT_NOTEQUAL) {
+            Varnode *cmpA = cmpOp->getIn(0);
+            Varnode *cmpB = cmpOp->getIn(1);
+            if ((cmpA == lo && cmpB->isConstant() && cmpB->getOffset() == 0) ||
+                (cmpB == lo && cmpA->isConstant() && cmpA->getOffset() == 0)) {
+              borrowMatched = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    // Only retry with swapped operands for the direct ADD case (not SUB or negated ADD)
+    if (attempt == 0 && hiInnerOp->code() == CPUI_INT_ADD) {
+      // Swap hi and borrowVn and try again
+      Varnode *tmp = hi;
+      hi = borrowVn;
+      borrowVn = tmp;
+    }
+    else {
+      break;
+    }
+  }
+  if (!borrowMatched) return 0;
+
+  // Pattern matched! Transform:
+  //   PIECE(neg_hi, neg_lo) => INT_2COMP(PIECE(hi, lo))
+  int4 wholesize = hi->getSize() + lo->getSize();
+
+  // Create PIECE(hi, lo)
+  PcodeOp *pieceOp = data.newOp(2, op->getAddr());
+  data.opSetOpcode(pieceOp, CPUI_PIECE);
+  Varnode *pieceOut = data.newUniqueOut(wholesize, pieceOp);
+  data.opSetInput(pieceOp, hi, 0);
+  data.opSetInput(pieceOp, lo, 1);
+  data.opInsertBefore(pieceOp, op);
+
+  // Transform original PIECE into INT_2COMP
+  data.opRemoveInput(op, 1);
+  data.opSetOpcode(op, CPUI_INT_2COMP);
+  data.opSetInput(op, pieceOut, 0);
+
+  return 1;
+}
+
+/// \class RuleSubBoolZext
+/// \brief Simplify `1 - ZEXT(bool)` into `ZEXT(!bool)`
+///
+/// The pattern `INT_SUB(1, INT_ZEXT(boolval))` is equivalent to
+/// `INT_ZEXT(BOOL_NEGATE(boolval))`. This arises in MSC 5.x code for
+/// boolean flag tests like `(flags & bit) != 0` which get compiled as
+/// `1 - zext(flags & bit == 0)` producing ugly output like
+/// `(bool)('\x01' - ((a & b) == 0))`.
+void RuleSubBoolZext::getOpList(vector<uint4> &oplist) const
+
+{
+  oplist.push_back(CPUI_INT_SUB);
+}
+
+int4 RuleSubBoolZext::applyOp(PcodeOp *op,Funcdata &data)
+
+{
+  // Match: INT_SUB(1, ZEXT(boolval))  or  INT_SUB(1, boolval) where boolval is boolean
+  Varnode *constVn = op->getIn(0);
+  if (!constVn->isConstant()) return 0;
+  if (constVn->getOffset() != 1) return 0;
+
+  Varnode *rhsVn = op->getIn(1);
+  Varnode *boolVn = (Varnode *)0;
+  bool hasZext = false;
+
+  // Case 1: INT_SUB(1, INT_ZEXT(boolval))
+  if (rhsVn->isWritten()) {
+    PcodeOp *rhsDef = rhsVn->getDef();
+    if (rhsDef->code() == CPUI_INT_ZEXT) {
+      Varnode *inner = rhsDef->getIn(0);
+      if (inner->isBooleanValue(data.isTypeRecoveryOn())) {
+        boolVn = inner;
+        hasZext = true;
+      }
+    }
+  }
+
+  // Case 2: INT_SUB(1, boolval) where boolval is directly boolean (same size)
+  if (boolVn == (Varnode *)0) {
+    if (rhsVn->isBooleanValue(data.isTypeRecoveryOn())) {
+      boolVn = rhsVn;
+    }
+  }
+
+  if (boolVn == (Varnode *)0) return 0;
+
+  // Transform: 1 - (zext(bool) or bool) => zext(!bool) or !bool
+  // Insert BOOL_NEGATE
+  PcodeOp *negOp = data.newOp(1, op->getAddr());
+  data.opSetOpcode(negOp, CPUI_BOOL_NEGATE);
+  Varnode *negOut = data.newUniqueOut(1, negOp);
+  data.opSetInput(negOp, boolVn, 0);
+  data.opInsertBefore(negOp, op);
+
+  // Transform SUB into ZEXT of negated bool
+  data.opRemoveInput(op, 1);
+  data.opSetOpcode(op, CPUI_INT_ZEXT);
+  data.opSetInput(op, negOut, 0);
+
+  return 1;
+}
+
+/// \class RulePieceShiftLeft
+/// \brief Collapse a carry-propagation left shift feeding a PIECE:
+/// `PIECE((hi << N) | (lo >> (K-N)), lo << N)` => `PIECE(hi, lo) << N`
+///
+/// Also handles the special case where N=1 and the carry is extracted as:
+/// `hi << 1 | ZEXT(lo < 0)` (since lo < 0 tests the MSB = carry out of lo << 1)
+void RulePieceShiftLeft::getOpList(vector<uint4> &oplist) const
+
+{
+  oplist.push_back(CPUI_PIECE);
+}
+
+/// Helper: check if \b vn is `base >> (pieceSize*8 - N)`, extracting the top N bits.
+/// If matched, set \b base and \b shiftAmt and return true.
+/// Also matches ZEXT(INT_SLESS(base, 0)) for the N=1 case (MSB extraction).
+static bool isCarryExtract(Varnode *vn, int4 pieceSize, Varnode *&base, int4 &shiftAmt)
+
+{
+  if (!vn->isWritten()) return false;
+  PcodeOp *def = vn->getDef();
+
+  // Form 1: ZEXT(INT_SLESS(base, 0)) — MSB extraction for N=1
+  if (def->code() == CPUI_INT_ZEXT) {
+    Varnode *boolVn = def->getIn(0);
+    if (!boolVn->isWritten()) return false;
+    PcodeOp *boolOp = boolVn->getDef();
+    if (boolOp->code() == CPUI_INT_SLESS) {
+      if (boolOp->getIn(1)->isConstant() && boolOp->getIn(1)->getOffset() == 0) {
+        base = boolOp->getIn(0);
+        shiftAmt = 1;
+        return true;
+      }
+    }
+    // Form 1b: ZEXT(INT_LESS(const, base)) where const = 2^(K-1) - 1, i.e. base >= 2^(K-1)
+    // This is another way to test MSB. Actually it's (base >> 15) cast to bool.
+    return false;
+  }
+
+  // Form 2: INT_RIGHT(base, K-N) or INT_SRIGHT(base, K-N)
+  if (def->code() == CPUI_INT_RIGHT || def->code() == CPUI_INT_SRIGHT) {
+    Varnode *saVn = def->getIn(1);
+    if (!saVn->isConstant()) return false;
+    int4 K = pieceSize * 8;
+    int4 sa = (int4)saVn->getOffset();
+    if (sa <= 0 || sa >= K) return false;
+    base = def->getIn(0);
+    shiftAmt = K - sa;  // N = K - sa
+    return true;
+  }
+
+  return false;
+}
+
+int4 RulePieceShiftLeft::applyOp(PcodeOp *op,Funcdata &data)
+
+{
+  // Match: PIECE(hi_result, lo_result) where
+  //   lo_result = lo << N
+  //   hi_result = (hi << N) | carryExtract(lo, N)
+  Varnode *hiVn = op->getIn(0);
+  Varnode *loVn = op->getIn(1);
+
+  // lo_result must be a left shift by constant
+  if (!loVn->isWritten()) return 0;
+  PcodeOp *loOp = loVn->getDef();
+  if (loOp->code() != CPUI_INT_LEFT) return 0;
+  Varnode *lo = loOp->getIn(0);
+  Varnode *loSaVn = loOp->getIn(1);
+  if (!loSaVn->isConstant()) return 0;
+  int4 N = (int4)loSaVn->getOffset();
+  if (N <= 0) return 0;
+  int4 pieceSize = lo->getSize();
+  if (N >= pieceSize * 8) return 0;
+
+  // hi_result must be: (hi << N) | carryExtract(lo, N)
+  if (!hiVn->isWritten()) return 0;
+  PcodeOp *hiOp = hiVn->getDef();
+  if (hiOp->code() != CPUI_INT_OR) return 0;
+
+  // Try both orderings of OR
+  for (int4 i = 0; i < 2; ++i) {
+    Varnode *orA = hiOp->getIn(i);
+    Varnode *orB = hiOp->getIn(1 - i);
+
+    // orA should be hi << N
+    if (!orA->isWritten()) continue;
+    PcodeOp *hiShOp = orA->getDef();
+    if (hiShOp->code() != CPUI_INT_LEFT) continue;
+    Varnode *hiSaVn = hiShOp->getIn(1);
+    if (!hiSaVn->isConstant()) continue;
+    if ((int4)hiSaVn->getOffset() != N) continue;
+    Varnode *hi = hiShOp->getIn(0);
+
+    // orB should be carry extract from lo with shift amount N
+    Varnode *carryBase = (Varnode *)0;
+    int4 carryN = 0;
+    if (!isCarryExtract(orB, pieceSize, carryBase, carryN)) continue;
+    if (carryN != N) continue;
+    if (carryBase != lo) continue;
+
+    // Pattern matched! Transform:
+    //   PIECE(hi_result, lo_result) => PIECE(hi, lo) << N
+    int4 wholesize = hi->getSize() + lo->getSize();
+
+    // Create PIECE(hi, lo)
+    PcodeOp *pieceOp = data.newOp(2, op->getAddr());
+    data.opSetOpcode(pieceOp, CPUI_PIECE);
+    Varnode *pieceOut = data.newUniqueOut(wholesize, pieceOp);
+    data.opSetInput(pieceOp, hi, 0);
+    data.opSetInput(pieceOp, lo, 1);
+    data.opInsertBefore(pieceOp, op);
+
+    // Transform original PIECE into INT_LEFT
+    data.opSetOpcode(op, CPUI_INT_LEFT);
+    data.opSetInput(op, pieceOut, 0);
+    data.opSetInput(op, data.newConstant(4, (uintb)N), 1);
+
+    return 1;
+  }
+
+  return 0;
+}
+
+/// \class RulePieceShiftRight
+/// \brief Collapse a carry-propagation right shift feeding a PIECE:
+/// `PIECE(hi >> N, (lo >> N) | (hi << (K-N)))` => `PIECE(hi, lo) >> N`
+///
+/// Handles both unsigned (INT_RIGHT) and signed/arithmetic (INT_SRIGHT) right shifts.
+/// For N=1, the carry inject may appear as `ZEXT((hi & 1) != 0) << (K-1)`.
+void RulePieceShiftRight::getOpList(vector<uint4> &oplist) const
+
+{
+  oplist.push_back(CPUI_PIECE);
+}
+
+/// Helper: check if \b vn injects bits from \b hi into the high part of lo.
+/// Matches patterns like: `INT_LEFT(X, K-N)` where X derives from the bottom N bits of hi.
+/// For N=1: `INT_LEFT(INT_ZEXT(INT_NOTEQUAL(INT_AND(hi, 1), 0)), K-1)`
+/// General: `INT_LEFT(INT_AND(hi, mask), K-N)` or `INT_LEFT(hi, K-N)` (when N bits at bottom)
+static bool isCarryInject(Varnode *vn, int4 pieceSize, Varnode *&hiBase, int4 &shiftAmt)
+
+{
+  if (!vn->isWritten()) return false;
+  PcodeOp *def = vn->getDef();
+  if (def->code() != CPUI_INT_LEFT) return false;
+
+  Varnode *saVn = def->getIn(1);
+  if (!saVn->isConstant()) return false;
+  int4 K = pieceSize * 8;
+  int4 leftSa = (int4)saVn->getOffset();
+  if (leftSa <= 0 || leftSa >= K) return false;
+  int4 N = K - leftSa;  // right shift amount
+
+  Varnode *src = def->getIn(0);
+
+  // Form 1: INT_LEFT(INT_ZEXT(INT_NOTEQUAL(INT_AND(hi, 1), 0)), K-1)  for N=1
+  if (src->isWritten()) {
+    PcodeOp *srcDef = src->getDef();
+    if (srcDef->code() == CPUI_INT_ZEXT) {
+      Varnode *boolVn = srcDef->getIn(0);
+      if (boolVn->isWritten()) {
+        PcodeOp *boolOp = boolVn->getDef();
+        if (boolOp->code() == CPUI_INT_NOTEQUAL) {
+          Varnode *cmpA = boolOp->getIn(0);
+          Varnode *cmpB = boolOp->getIn(1);
+          if (cmpB->isConstant() && cmpB->getOffset() == 0 && cmpA->isWritten()) {
+            PcodeOp *andOp = cmpA->getDef();
+            if (andOp->code() == CPUI_INT_AND) {
+              Varnode *andA = andOp->getIn(0);
+              Varnode *andB = andOp->getIn(1);
+              uintb mask = ((uintb)1 << N) - 1;
+              if (andB->isConstant() && andB->getOffset() == mask) {
+                hiBase = andA;
+                shiftAmt = N;
+                return true;
+              }
+              if (andA->isConstant() && andA->getOffset() == mask) {
+                hiBase = andB;
+                shiftAmt = N;
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+    // Form 2: INT_LEFT(INT_AND(hi, mask), K-N) - direct mask and shift
+    if (srcDef->code() == CPUI_INT_AND) {
+      Varnode *andA = srcDef->getIn(0);
+      Varnode *andB = srcDef->getIn(1);
+      uintb mask = ((uintb)1 << N) - 1;
+      if (andB->isConstant() && andB->getOffset() == mask) {
+        hiBase = andA;
+        shiftAmt = N;
+        return true;
+      }
+      if (andA->isConstant() && andA->getOffset() == mask) {
+        hiBase = andB;
+        shiftAmt = N;
+        return true;
+      }
+    }
+  }
+
+  // Form 3: INT_LEFT(hi, K-N) - when N=1 or when full value works (shift pushes out high bits)
+  // This works because (hi << (K-N)) naturally masks to the bottom N bits shifted up
+  hiBase = src;
+  shiftAmt = N;
+  return true;
+}
+
+int4 RulePieceShiftRight::applyOp(PcodeOp *op,Funcdata &data)
+
+{
+  Varnode *hiVn = op->getIn(0);
+  Varnode *loVn = op->getIn(1);
+
+  // hi_result must be a right shift by constant
+  if (!hiVn->isWritten()) return 0;
+  PcodeOp *hiOp = hiVn->getDef();
+  OpCode hiOpc = hiOp->code();
+  if (hiOpc != CPUI_INT_RIGHT && hiOpc != CPUI_INT_SRIGHT) return 0;
+  Varnode *hi = hiOp->getIn(0);
+  Varnode *hiSaVn = hiOp->getIn(1);
+  if (!hiSaVn->isConstant()) return 0;
+  int4 N = (int4)hiSaVn->getOffset();
+  if (N <= 0) return 0;
+  int4 pieceSize = hi->getSize();
+  if (N >= pieceSize * 8) return 0;
+
+  // lo_result must be: (lo >> N) | carryInject(hi, N)
+  if (!loVn->isWritten()) return 0;
+  PcodeOp *loOp = loVn->getDef();
+  if (loOp->code() != CPUI_INT_OR) return 0;
+
+  for (int4 i = 0; i < 2; ++i) {
+    Varnode *orA = loOp->getIn(i);
+    Varnode *orB = loOp->getIn(1 - i);
+
+    // orA should be lo >> N
+    if (!orA->isWritten()) continue;
+    PcodeOp *loShOp = orA->getDef();
+    if (loShOp->code() != CPUI_INT_RIGHT) continue;
+    Varnode *loSaVn2 = loShOp->getIn(1);
+    if (!loSaVn2->isConstant()) continue;
+    if ((int4)loSaVn2->getOffset() != N) continue;
+    Varnode *lo = loShOp->getIn(0);
+
+    // orB should be carry inject from hi
+    Varnode *carryHi = (Varnode *)0;
+    int4 carryN = 0;
+    if (!isCarryInject(orB, pieceSize, carryHi, carryN)) continue;
+    if (carryN != N) continue;
+    if (carryHi != hi) continue;
+
+    // Pattern matched! Transform:
+    //   PIECE(hi_result, lo_result) => PIECE(hi, lo) >> N
+    int4 wholesize = hi->getSize() + lo->getSize();
+
+    PcodeOp *pieceOp = data.newOp(2, op->getAddr());
+    data.opSetOpcode(pieceOp, CPUI_PIECE);
+    Varnode *pieceOut = data.newUniqueOut(wholesize, pieceOp);
+    data.opSetInput(pieceOp, hi, 0);
+    data.opSetInput(pieceOp, lo, 1);
+    data.opInsertBefore(pieceOp, op);
+
+    // Use the same shift type (signed or unsigned) as the hi shift
+    data.opSetOpcode(op, hiOpc);
+    data.opSetInput(op, pieceOut, 0);
+    data.opSetInput(op, data.newConstant(4, (uintb)N), 1);
+
+    return 1;
+  }
+
+  return 0;
 }
 
 } // End namespace ghidra

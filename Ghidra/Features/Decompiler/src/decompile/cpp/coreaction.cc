@@ -5986,6 +5986,12 @@ void ActionDatabase::universalAction(Architecture *conf)
 	actprop->addRule( new RuleSubCancel("analysis") );
 	actprop->addRule( new RuleShiftSub("analysis") );
 	actprop->addRule( new RuleHumptyDumpty("analysis") );
+	actprop->addRule( new RulePieceAddSub("analysis") );
+	actprop->addRule( new RulePieceCarryAdd("analysis") );
+	actprop->addRule( new RulePieceNegate("analysis") );
+	actprop->addRule( new RuleSubBoolZext("analysis") );
+	actprop->addRule( new RulePieceShiftLeft("analysis") );
+	actprop->addRule( new RulePieceShiftRight("analysis") );
 	actprop->addRule( new RuleDumptyHump("analysis") );
 	actprop->addRule( new RuleHumptyOr("analysis") );
 	actprop->addRule( new RuleNegateIdentity("analysis") );
