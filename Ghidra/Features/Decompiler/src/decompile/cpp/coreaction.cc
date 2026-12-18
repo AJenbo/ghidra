@@ -5997,6 +5997,7 @@ void ActionDatabase::universalAction(Architecture *conf)
 	actprop->addRule( new RuleSignForm("analysis") );
 	actprop->addRule( new RuleSignForm2("analysis") );
 	actprop->addRule( new RuleSignDiv2("analysis") );
+	actprop->addRule( new RuleSignDiv2n("analysis") );
 	actprop->addRule( new RuleDivChain("analysis") );
 	actprop->addRule( new RuleSignNearMult("analysis") );
 	actprop->addRule( new RuleModOpt("analysis") );
