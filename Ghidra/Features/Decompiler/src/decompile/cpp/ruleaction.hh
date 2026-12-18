@@ -1339,6 +1339,17 @@ public:
   virtual int4 applyOp(PcodeOp *op,Funcdata &data);
 };
 
+class RuleSignDiv2n : public Rule {
+public:
+  RuleSignDiv2n(const string &g) : Rule( g, 0, "signdiv2n") {}	///< Constructor
+  virtual Rule *clone(const ActionGroupList &grouplist) const {
+    if (!grouplist.contains(getGroup())) return (Rule *)0;
+    return new RuleSignDiv2n(getGroup());
+  }
+  virtual void getOpList(vector<uint4> &oplist) const;
+  virtual int4 applyOp(PcodeOp *op,Funcdata &data);
+};
+
 class RuleDivChain : public Rule {
 public:
   RuleDivChain(const string &g) : Rule( g, 0, "divchain") {}	///< Constructor

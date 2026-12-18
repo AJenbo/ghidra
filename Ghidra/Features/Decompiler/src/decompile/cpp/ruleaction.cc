@@ -8668,6 +8668,133 @@ int4 RuleSignDiv2::applyOp(PcodeOp *op,Funcdata &data)
   return 1;
 }
 
+/// \class RuleSignDiv2n
+/// \brief Convert sign-based power-of-2 division: `(((V ^ S) - S) s>> N) ^ S) - S  =>  V s/ 2^N`
+///
+/// where S = V s>> (size*8-1).  This is the MSC 5.x 16-bit signed division by power-of-2 pattern:
+/// take the absolute value, shift it right, and reapply the sign.
+/// Note: subtraction `a - b` may appear as `INT_ADD(a, INT_MULT(b, -1))`.
+///
+/// The compiler uses an arithmetic shift, so the sequence differs from true signed division for the
+/// single input V == INT_MIN: the absolute value overflows, and the result is +2^(size*8-1-N)
+/// instead of -2^(size*8-1-N).  For every other input the two are identical.  The rule accepts this
+/// because the sequence is how the compiler implements `V / 2^N` in the original source.
+
+/// \brief Check if \b op computes `a - sign` where sign is returned.
+///
+/// Handles both `INT_SUB(a, sign)` and `INT_ADD(a, INT_MULT(sign, -1))`.
+/// \param op is the PcodeOp to check
+/// \param a will hold the other operand
+/// \param sign will hold the sign Varnode
+/// \return \b true if the pattern matches
+static bool matchSubSign(PcodeOp *op,Varnode *&a,Varnode *&sign)
+
+{
+  if (op->code() == CPUI_INT_SUB) {
+    a = op->getIn(0);
+    sign = op->getIn(1);
+    return true;
+  }
+  if (op->code() == CPUI_INT_ADD) {
+    // Check both input slots for INT_MULT(x, -1)
+    for (int4 i = 0; i < 2; ++i) {
+      Varnode *vn = op->getIn(i);
+      if (!vn->isWritten()) continue;
+      PcodeOp *multop = vn->getDef();
+      if (multop->code() != CPUI_INT_MULT) continue;
+      if (!multop->getIn(1)->isConstant()) continue;
+      if (multop->getIn(1)->getOffset() != calc_mask(multop->getIn(1)->getSize())) continue;
+      sign = multop->getIn(0);
+      a = op->getIn(1 - i);
+      return true;
+    }
+  }
+  return false;
+}
+
+void RuleSignDiv2n::getOpList(vector<uint4> &oplist) const
+
+{
+  oplist.push_back(CPUI_INT_SUB);
+  oplist.push_back(CPUI_INT_ADD);
+}
+
+int4 RuleSignDiv2n::applyOp(PcodeOp *op,Funcdata &data)
+
+{
+  // Match:  result = (((V ^ S) - S) s>> N) ^ S) - S
+  // where S = V s>> (size*8-1)
+  // The outermost op is the final "- S"
+  Varnode *outerA, *outerSign;
+  if (!matchSubSign(op, outerA, outerSign)) return 0;
+
+  // outerA should be the result of XOR
+  if (!outerA->isWritten()) return 0;
+  PcodeOp *xor2op = outerA->getDef();
+  if (xor2op->code() != CPUI_INT_XOR) return 0;
+
+  // One input of the XOR should be outerSign, the other is the shift result
+  Varnode *shiftout = (Varnode *)0;
+  if (xor2op->getIn(0) == outerSign)
+    shiftout = xor2op->getIn(1);
+  else if (xor2op->getIn(1) == outerSign)
+    shiftout = xor2op->getIn(0);
+  else
+    return 0;
+
+  // shiftout should be INT_SRIGHT by constant N
+  if (!shiftout->isWritten()) return 0;
+  PcodeOp *shiftop = shiftout->getDef();
+  if (shiftop->code() != CPUI_INT_SRIGHT) return 0;
+  if (!shiftop->getIn(1)->isConstant()) return 0;
+  int4 n = (int4)shiftop->getIn(1)->getOffset();
+  if (n <= 0) return 0;
+
+  // Input to shift should be the result of "(V ^ S) - S"
+  Varnode *subout = shiftop->getIn(0);
+  if (!subout->isWritten()) return 0;
+  PcodeOp *subop = subout->getDef();
+  Varnode *innerA, *innerSign;
+  if (!matchSubSign(subop, innerA, innerSign)) return 0;
+
+  // innerSign must be the same as outerSign
+  if (innerSign != outerSign) return 0;
+
+  // innerA should be the result of XOR(V, S)
+  if (!innerA->isWritten()) return 0;
+  PcodeOp *xor1op = innerA->getDef();
+  if (xor1op->code() != CPUI_INT_XOR) return 0;
+
+  // One input of XOR should be outerSign, the other is V
+  Varnode *V = (Varnode *)0;
+  if (xor1op->getIn(0) == outerSign)
+    V = xor1op->getIn(1);
+  else if (xor1op->getIn(1) == outerSign)
+    V = xor1op->getIn(0);
+  else
+    return 0;
+
+  // outerSign must be V s>> (size*8-1)
+  if (!outerSign->isWritten()) return 0;
+  PcodeOp *signop = outerSign->getDef();
+  if (signop->code() != CPUI_INT_SRIGHT) return 0;
+  if (signop->getIn(0) != V) return 0;
+  if (!signop->getIn(1)->isConstant()) return 0;
+  int4 sz = V->getSize();
+  if ((int4)signop->getIn(1)->getOffset() != sz * 8 - 1) return 0;
+  if (V->isFree()) return 0;
+
+  // The shift amount N must be less than the sign shift
+  if (n >= sz * 8 - 1) return 0;
+
+  // Replace:  op becomes INT_SDIV(V, 1 << N)
+  uintb divisor = (uintb)1 << n;
+  data.opSetInput(op, V, 0);
+  data.opSetInput(op, data.newConstant(sz, divisor), 1);
+  data.opSetOpcode(op, CPUI_INT_SDIV);
+  return 1;
+}
+
 /// \class RuleDivChain
 /// \brief Collapse two consecutive divisions:  `(x / c1) / c2  =>  x / (c1*c2)`
 void RuleDivChain::getOpList(vector<uint4> &oplist) const
